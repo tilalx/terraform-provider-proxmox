@@ -1164,3 +1164,17 @@ func (d *GetResponseData) UnmarshalJSON(b []byte) error {
 
 	return nil
 }
+
+// MigrateRequestBody contains the data for a container migrate request.
+type MigrateRequestBody struct {
+	BandwidthLimit  *int              `json:"bwlimit,omitempty"       url:"bwlimit,omitempty"`
+	OnlineMigration *types.CustomBool `json:"online,omitempty"        url:"online,omitempty,int"`
+	Restart         *types.CustomBool `json:"restart,omitempty"       url:"restart,omitempty,int"`
+	TargetNode      string            `json:"target"                  url:"target"`
+	TargetStorage   *string           `json:"targetstorage,omitempty" url:"targetstorage,omitempty"`
+}
+
+// MigrateResponseBody contains the body from a container migrate response.
+type MigrateResponseBody struct {
+	Data *string `json:"data,omitempty"`
+}

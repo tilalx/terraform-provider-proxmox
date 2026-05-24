@@ -18,6 +18,9 @@ import (
 // ErrVMDoesNotExist is returned when the VM identifier cannot be found on any cluster node.
 var ErrVMDoesNotExist = errors.New("unable to find VM identifier on any cluster node")
 
+// ErrContainerDoesNotExist is returned when the container identifier cannot be found on any cluster node.
+var ErrContainerDoesNotExist = errors.New("unable to find container identifier on any cluster node")
+
 // GetNextID retrieves the next free VM identifier for the cluster.
 func (c *Client) GetNextID(ctx context.Context, vmID *int) (*int, error) {
 	reqBody := &NextIDRequestBody{
@@ -80,4 +83,29 @@ func (c *Client) GetVMNodeName(ctx context.Context, vmID int) (*string, error) {
 	}
 
 	return nil, ErrVMDoesNotExist
+}
+
+// GetClusterResourcesContainer retrieves current LXC container resources for cluster.
+func (c *Client) GetClusterResourcesContainer(ctx context.Context) ([]*ResourcesListResponseData, error) {
+	return c.GetClusterResources(ctx, "lxc")
+}
+
+// GetContainerNodeName gets node for specified vmID (LXC container).
+func (c *Client) GetContainerNodeName(ctx context.Context, vmID int) (*string, error) {
+	allContainers, err := c.GetClusterResourcesContainer(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if allContainers == nil {
+		return nil, api.ErrNoDataObjectInResponse
+	}
+
+	for _, v := range allContainers {
+		if v.VMID == vmID {
+			return &v.NodeName, nil
+		}
+	}
+
+	return nil, ErrContainerDoesNotExist
 }

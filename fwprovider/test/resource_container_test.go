@@ -3143,6 +3143,103 @@ func TestAccResourceContainerRemoveDiskBlock(t *testing.T) {
 	})
 }
 
+func TestAccResourceContainerNodeMigration(t *testing.T) {
+	te := InitEnvironment(t)
+
+	if te.Node2Name == "" {
+		t.Skip("Skipping: Node2Name not defined (set PROXMOX_VE_ACC_NODE_2_NAME)")
+	}
+
+	imageFileName := fmt.Sprintf("%d-alpine-3.22-default_20250617_amd64.tar.xz", time.Now().UnixMicro())
+	testAccDownloadContainerTemplate(t, te, imageFileName)
+
+	accTestContainerID := 100000 + rand.Intn(99999)
+
+	te.AddTemplateVars(map[string]interface{}{
+		"ImageFileName":   imageFileName,
+		"TestContainerID": accTestContainerID,
+	})
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: te.AccProviders,
+		Steps: []resource.TestStep{
+			{
+				Config: te.RenderConfig(`
+				resource "proxmox_virtual_environment_container" "test_container" {
+					node_name       = "{{.NodeName}}"
+					vm_id           = {{.TestContainerID}}
+					started         = false
+					unprivileged    = true
+					timeout_migrate = 600
+
+					disk {
+						datastore_id = "local-lvm"
+						size         = 4
+					}
+
+					initialization {
+						hostname = "test-node-migration"
+						ip_config {
+							ipv4 {
+								address = "dhcp"
+							}
+						}
+					}
+
+					network_interface {
+						name = "eth0"
+					}
+
+					operating_system {
+						template_file_id = "local:vztmpl/{{.ImageFileName}}"
+						type             = "alpine"
+					}
+				}`),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(accTestContainerName, "node_name", te.NodeName),
+				),
+			},
+			{
+				// Changing node_name triggers migration, not recreation.
+				Config: te.RenderConfig(`
+				resource "proxmox_virtual_environment_container" "test_container" {
+					node_name       = "{{.Node2Name}}"
+					vm_id           = {{.TestContainerID}}
+					started         = false
+					unprivileged    = true
+					timeout_migrate = 600
+
+					disk {
+						datastore_id = "local-lvm"
+						size         = 4
+					}
+
+					initialization {
+						hostname = "test-node-migration"
+						ip_config {
+							ipv4 {
+								address = "dhcp"
+							}
+						}
+					}
+
+					network_interface {
+						name = "eth0"
+					}
+
+					operating_system {
+						template_file_id = "local:vztmpl/{{.ImageFileName}}"
+						type             = "alpine"
+					}
+				}`),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(accTestContainerName, "node_name", te.Node2Name),
+				),
+			},
+		},
+	})
+}
+
 func testAccDownloadContainerTemplate(t *testing.T, te *Environment, imageFileName string) {
 	t.Helper()
 	err := te.NodeStorageClient().DownloadFileByURL(context.Background(), &storage.DownloadURLPostRequestBody{

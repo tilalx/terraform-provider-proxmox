@@ -302,7 +302,7 @@ The `mount_point.volume` attribute accepts three forms:
     - `name` - (Required) The network interface name.
     - `rate_limit` - (Optional) The rate limit in megabytes per second.
     - `vlan_id` - (Optional) The VLAN identifier.
-- `node_name` - (Required) The name of the node to assign the container to.
+- `node_name` - (Required) The name of the node to assign the container to. Changing this migrates the container to the new node instead of recreating it.
 - `operating_system` - (Required) The Operating System configuration.
     - `template_file_id` - (Required) The identifier for an OS template file.
        The ID format is `<datastore_id>:<content_type>/<file_name>`, for example `local:iso/jammy-server-cloudimg-amd64.tar.gz`.
@@ -339,6 +339,7 @@ The `mount_point.volume` attribute accepts three forms:
 - `template` - (Optional) Whether to create a template (defaults to `false`).
 - `timeout_create` - (Optional) Timeout for creating a container in seconds (defaults to 1800).
 - `timeout_clone` - (Optional) Timeout for cloning a container in seconds (defaults to 1800).
+- `timeout_migrate` - (Optional) Timeout for migrating a container to another node in seconds (defaults to 1800).
 - `timeout_delete` - (Optional) Timeout for deleting a container in seconds (defaults to 60).
 - `timeout_update` - (Optional) Timeout for updating a container in seconds (defaults to 1800).
 - `unprivileged` - (Optional) Whether the container runs as unprivileged on the host (defaults to `false`).

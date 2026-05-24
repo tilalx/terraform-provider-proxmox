@@ -469,6 +469,32 @@ func (c *Client) WaitForContainerConfigUnlock(ctx context.Context, ignoreErrorRe
 	return nil
 }
 
+// MigrateContainer migrates a container to another node.
+func (c *Client) MigrateContainer(ctx context.Context, d *MigrateRequestBody) tasks.TaskResult {
+	taskID, err := c.MigrateContainerAsync(ctx, d)
+	if err != nil {
+		return tasks.TaskFailed(err)
+	}
+
+	return c.Tasks().WaitForTask(ctx, *taskID)
+}
+
+// MigrateContainerAsync migrates a container to another node asynchronously.
+func (c *Client) MigrateContainerAsync(ctx context.Context, d *MigrateRequestBody) (*string, error) {
+	resBody := &MigrateResponseBody{}
+
+	err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("migrate"), d, resBody)
+	if err != nil {
+		return nil, fmt.Errorf("error migrating container: %w", err)
+	}
+
+	if resBody.Data == nil {
+		return nil, api.ErrNoDataObjectInResponse
+	}
+
+	return resBody.Data, nil
+}
+
 // ResizeContainerDisk resizes a container disk.
 func (c *Client) ResizeContainerDisk(ctx context.Context, d *ResizeRequestBody) tasks.TaskResult {
 	op := retry.NewTaskOperation("container disk resize",

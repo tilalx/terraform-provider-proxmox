@@ -25,6 +25,7 @@ import (
 
 	"github.com/bpg/terraform-provider-proxmox/proxmox"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
+	haresources "github.com/bpg/terraform-provider-proxmox/proxmox/cluster/ha/resources"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/helpers/ptr"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/containers"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/tasks"
@@ -99,6 +100,7 @@ const (
 	dvTemplate                          = false
 	dvTimeoutCreate                     = 1800
 	dvTimeoutClone                      = 1800
+	dvTimeoutMigrate                    = 1800
 	dvTimeoutUpdate                     = 1800
 	dvTimeoutDelete                     = 60
 	dvUnprivileged                      = false
@@ -207,6 +209,7 @@ const (
 	mkTemplate                          = "template"
 	mkTimeoutCreate                     = "timeout_create"
 	mkTimeoutClone                      = "timeout_clone"
+	mkTimeoutMigrate                    = "timeout_migrate"
 	mkTimeoutUpdate                     = "timeout_update"
 	mkTimeoutDelete                     = "timeout_delete"
 	mkUnprivileged                      = "unprivileged"
@@ -988,7 +991,6 @@ func Container() *schema.Resource {
 				Type:        schema.TypeString,
 				Description: "The node name",
 				Required:    true,
-				ForceNew:    true,
 			},
 			mkOperatingSystem: {
 				Type:        schema.TypeList,
@@ -1105,6 +1107,12 @@ func Container() *schema.Resource {
 				Description: "Clone container timeout",
 				Optional:    true,
 				Default:     dvTimeoutClone,
+			},
+			mkTimeoutMigrate: {
+				Type:        schema.TypeInt,
+				Description: "Migrate container timeout",
+				Optional:    true,
+				Default:     dvTimeoutMigrate,
 			},
 			mkTimeoutUpdate: {
 				Type:        schema.TypeInt,
@@ -3522,6 +3530,20 @@ func containerUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Di
 		return diag.FromErr(e)
 	}
 
+	if d.HasChange(mkNodeName) {
+		migrateTimeoutSec := d.Get(mkTimeoutMigrate).(int)
+
+		migrateCtx, migrateCancel := context.WithTimeout(ctx, time.Duration(migrateTimeoutSec)*time.Second)
+		defer migrateCancel()
+
+		oldNodeNameValue, _ := d.GetChange(mkNodeName)
+		oldNodeName := oldNodeNameValue.(string)
+
+		if migrateDiags := migrateContainer(migrateCtx, client, vmID, oldNodeName, nodeName); migrateDiags.HasError() {
+			return migrateDiags
+		}
+	}
+
 	containerAPI := client.Node(nodeName).Container(vmID)
 
 	// Prepare the new request object.
@@ -4288,4 +4310,243 @@ func skipDnsDiffIfEmpty(k, oldValue, newValue string, d *schema.ResourceData) bo
 	}
 
 	return false
+}
+
+// migrateContainer migrates a container to a different node, handling HA-managed containers.
+func migrateContainer(ctx context.Context, client proxmox.Client, vmID int, sourceNode, targetNode string) diag.Diagnostics {
+	containerAPI := client.Node(sourceNode).Container(vmID)
+
+	status, err := containerAPI.GetContainerStatus(ctx)
+	if err != nil {
+		return diag.FromErr(fmt.Errorf("failed to get container %d status: %w", vmID, err))
+	}
+
+	isRunning := status.Status == "running"
+
+	haResourceID := types.HAResourceID{
+		Type: types.HAResourceTypeContainer,
+		Name: strconv.Itoa(vmID),
+	}
+
+	isHAManaged, err := client.Cluster().HA().Resources().Exists(ctx, haResourceID)
+	if err != nil {
+		return diag.FromErr(fmt.Errorf("failed to check HA status for container %d: %w", vmID, err))
+	}
+
+	if isRunning && isHAManaged {
+		return diag.FromErr(migrateHAContainer(ctx, client, vmID, haResourceID, targetNode))
+	}
+
+	if !isRunning && isHAManaged {
+		return migrateStoppedHAContainer(ctx, client, vmID, haResourceID, sourceNode, targetNode)
+	}
+
+	return migrateNonHAContainer(ctx, client, vmID, sourceNode, targetNode, isRunning)
+}
+
+// migrateHAContainer migrates a running HA-managed container using the HA migrate endpoint.
+func migrateHAContainer(
+	ctx context.Context,
+	client proxmox.Client,
+	vmID int,
+	haResourceID types.HAResourceID,
+	targetNode string,
+) error {
+	tflog.Info(ctx, "container is HA-managed, using HA migration endpoint", map[string]any{
+		"vm_id":       vmID,
+		"target_node": targetNode,
+	})
+
+	resp, err := client.Cluster().HA().Resources().Migrate(ctx, haResourceID, targetNode)
+	if err != nil {
+		return fmt.Errorf("failed to initiate HA migration for container %d: %w", vmID, err)
+	}
+
+	if resp != nil {
+		tflog.Debug(ctx, "HA migration request accepted", map[string]any{
+			"vm_id":          vmID,
+			"requested_node": resp.RequestedNode,
+		})
+	}
+
+	return waitForContainerOnNode(ctx, client, vmID, targetNode)
+}
+
+// migrateStoppedHAContainer migrates a stopped HA-managed container by temporarily removing it from HA.
+func migrateStoppedHAContainer(
+	ctx context.Context,
+	client proxmox.Client,
+	vmID int,
+	haResourceID types.HAResourceID,
+	sourceNode, targetNode string,
+) diag.Diagnostics {
+	tflog.Info(ctx, "migrating stopped HA-managed container (temporarily removing from HA)", map[string]any{
+		"vm_id":       vmID,
+		"source_node": sourceNode,
+		"target_node": targetNode,
+	})
+
+	haClient := client.Cluster().HA().Resources()
+
+	haConfig, err := haClient.Get(ctx, haResourceID)
+	if err != nil {
+		return diag.FromErr(fmt.Errorf("failed to get HA resource config for container %d: %w", vmID, err))
+	}
+
+	err = haClient.Delete(ctx, haResourceID)
+	if err != nil {
+		return diag.FromErr(fmt.Errorf("failed to remove container %d from HA: %w", vmID, err))
+	}
+
+	migrateDiags := migrateNonHAContainer(ctx, client, vmID, sourceNode, targetNode, false)
+	if migrateDiags.HasError() {
+		if haErr := readdContainerToHA(ctx, haClient, haResourceID, haConfig); haErr != nil {
+			tflog.Warn(ctx, "failed to re-add container to HA after migration failure", map[string]any{
+				"vm_id": vmID,
+				"error": haErr.Error(),
+			})
+		}
+
+		return migrateDiags
+	}
+
+	err = readdContainerToHA(ctx, haClient, haResourceID, haConfig)
+	if err != nil {
+		migrateDiags = append(migrateDiags, diag.FromErr(fmt.Errorf("failed to re-add container %d to HA after migration: %w", vmID, err))...)
+	}
+
+	return migrateDiags
+}
+
+// readdContainerToHA re-adds a container to HA with its previous configuration.
+func readdContainerToHA(
+	ctx context.Context,
+	haClient *haresources.Client,
+	haResourceID types.HAResourceID,
+	haConfig *haresources.HAResourceGetResponseData,
+) error {
+	createBody := &haresources.HAResourceCreateRequestBody{
+		ID: haResourceID,
+		HAResourceDataBase: haresources.HAResourceDataBase{
+			Comment:     haConfig.Comment,
+			Group:       haConfig.Group,
+			MaxRelocate: haConfig.MaxRelocate,
+			MaxRestart:  haConfig.MaxRestart,
+			State:       haConfig.State,
+		},
+	}
+
+	return haClient.Create(ctx, createBody)
+}
+
+// migrateNonHAContainer migrates a non-HA container using the standard migrate endpoint.
+func migrateNonHAContainer(
+	ctx context.Context,
+	client proxmox.Client,
+	vmID int,
+	sourceNode, targetNode string,
+	isRunning bool,
+) diag.Diagnostics {
+	containerAPI := client.Node(sourceNode).Container(vmID)
+
+	trueValue := types.CustomBool(true)
+
+	migrateBody := &containers.MigrateRequestBody{
+		TargetNode: targetNode,
+	}
+
+	// Running containers with local storage require restart migration (stop, copy, start).
+	// Online migration only works with shared or bind-mount storage.
+	if isRunning {
+		migrateBody.Restart = &trueValue
+	}
+
+	return sdkresource.TaskResultDiags(containerAPI.MigrateContainer(ctx, migrateBody), "container migrate")
+}
+
+// waitForContainerOnNode polls until the container is on the target node and unlocked.
+// Maximum wait time is 5 minutes (150 attempts at 2-second intervals).
+func waitForContainerOnNode(ctx context.Context, client proxmox.Client, vmID int, targetNode string) error {
+	const maxAttempts = 150 // 5 minutes max
+
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
+	var lastNode *string
+
+	onTargetNode := false
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for container on node: %w", ctx.Err())
+		case <-ticker.C:
+			currentNode, err := client.Cluster().GetContainerNodeName(ctx, vmID)
+			if err != nil {
+				tflog.Debug(ctx, "failed to get container location, retrying...", map[string]any{
+					"vm_id":   vmID,
+					"attempt": attempt,
+					"error":   err.Error(),
+				})
+
+				continue
+			}
+
+			lastNode = currentNode
+
+			if currentNode != nil && *currentNode == targetNode {
+				onTargetNode = true
+
+				containerAPI := client.Node(targetNode).Container(vmID)
+
+				status, err := containerAPI.GetContainerStatus(ctx)
+				if err != nil {
+					tflog.Debug(ctx, "failed to get container status, retrying...", map[string]any{
+						"vm_id":   vmID,
+						"attempt": attempt,
+						"error":   err.Error(),
+					})
+
+					continue
+				}
+
+				if status.Lock != nil && *status.Lock != "" {
+					tflog.Debug(ctx, "container on target node but still locked, waiting...", map[string]any{
+						"vm_id":       vmID,
+						"target_node": targetNode,
+						"lock":        *status.Lock,
+						"attempt":     attempt,
+					})
+
+					continue
+				}
+
+				tflog.Debug(ctx, "container is now on target node and unlocked", map[string]any{
+					"vm_id":       vmID,
+					"target_node": targetNode,
+					"attempts":    attempt,
+				})
+
+				return nil
+			}
+
+			tflog.Debug(ctx, "container not yet on target node, waiting...", map[string]any{
+				"vm_id":        vmID,
+				"current_node": currentNode,
+				"target_node":  targetNode,
+				"attempt":      attempt,
+			})
+		}
+	}
+
+	lastNodeStr := "<unknown>"
+	if lastNode != nil {
+		lastNodeStr = *lastNode
+	}
+
+	if onTargetNode {
+		return fmt.Errorf("container %d on node %s but still locked after timeout", vmID, targetNode)
+	}
+
+	return fmt.Errorf("container %d did not migrate to node %s within timeout (last seen on %s)", vmID, targetNode, lastNodeStr)
 }
